@@ -211,3 +211,173 @@ fn no_ambiguity_errors() {
     .finish();
     app.update();
 }
+
+// Detector for the aliasing that precedes the `StableVec::index_mut` panic: every live
+// `ColliderTreeProxyKey` must resolve to a proxy that points back at its own entity. A key
+// resolving to `None` or to another entity is the aliased state that a later "moved" bit
+// turns into the crash. Checked after every tick so the sequence that forms it is caught.
+#[cfg(all(feature = "2d", feature = "default-collider"))]
+#[test]
+fn proxy_keys_stay_consistent_under_body_churn() {
+    use crate::collider_tree::{ColliderTreeProxyKey, ColliderTrees};
+    use bevy::ecs::entity::Entity;
+
+    fn check(app: &mut App, when: &str) {
+        let world = app.world_mut();
+        let mut q = world.query::<(Entity, &ColliderTreeProxyKey)>();
+        let pairs: Vec<(Entity, ColliderTreeProxyKey)> =
+            q.iter(world).map(|(e, k)| (e, *k)).collect();
+        let trees = world.resource::<ColliderTrees>();
+        let mut bad = Vec::new();
+        for (entity, key) in pairs {
+            if key == ColliderTreeProxyKey::PLACEHOLDER {
+                continue;
+            }
+            match trees.get_proxy(key) {
+                None => bad.push(format!("{entity:?} key={key:?} -> MISSING proxy")),
+                Some(p) if p.collider != entity => {
+                    bad.push(format!("{entity:?} key={key:?} -> proxy of {:?}", p.collider))
+                }
+                Some(_) => {}
+            }
+        }
+        assert!(bad.is_empty(), "aliased proxy keys after {when}: {bad:?}");
+    }
+
+    let mut app = create_app();
+    app.world_mut().spawn((
+        RigidBody::Static,
+        Position(Vector::NEG_Y * 50.0),
+        Collider::rectangle(1000.0, 10.0),
+    ));
+
+    let spawn_mover = |world: &mut World, x: f32| -> Entity {
+        world
+            .spawn((
+                RigidBody::Dynamic,
+                Position(Vector::new(x, 0.0)),
+                LinearVelocity(Vector::new(0.0, -20.0)),
+                Collider::circle(1.0),
+            ))
+            .id()
+    };
+    let mut movers: Vec<Entity> =
+        (0..48).map(|i| spawn_mover(app.world_mut(), i as f32 * 3.0)).collect();
+    for _ in 0..4 {
+        tick_app(&mut app, 1.0 / 60.0);
+    }
+    check(&mut app, "warmup");
+
+    for frame in 0..120 {
+        // Projectile that becomes a drone: dynamic body, collider re-inserted, then the
+        // RigidBody is swapped and finally removed, mirroring the drone lifecycle.
+        let drone = app
+            .world_mut()
+            .spawn((
+                RigidBody::Dynamic,
+                Position(Vector::new((frame as f32).sin() * 50.0, 30.0)),
+                LinearVelocity(Vector::new(5.0, 0.0)),
+                Collider::circle(1.0),
+            ))
+            .id();
+        tick_app(&mut app, 1.0 / 60.0);
+        check(&mut app, "drone spawn");
+
+        app.world_mut()
+            .entity_mut(drone)
+            .insert((Collider::circle(2.0), CollisionLayers::default()));
+        tick_app(&mut app, 1.0 / 60.0);
+        check(&mut app, "collider reinsert");
+
+        {
+            let mut e = app.world_mut().entity_mut(drone);
+            e.remove::<RigidBody>();
+            e.insert(Sensor);
+            e.insert(RigidBody::Kinematic);
+        }
+        tick_app(&mut app, 1.0 / 60.0);
+        check(&mut app, "swap to kinematic sensor");
+
+        app.world_mut().entity_mut(drone).remove::<RigidBody>();
+        tick_app(&mut app, 1.0 / 60.0);
+        check(&mut app, "remove rigidbody (drift)");
+
+        if let Some(old) = movers.pop() {
+            app.world_mut().entity_mut(old).despawn();
+        }
+        movers.push(spawn_mover(app.world_mut(), (frame as f32).cos() * 60.0));
+        app.world_mut().entity_mut(drone).despawn();
+        tick_app(&mut app, 1.0 / 60.0);
+        check(&mut app, "despawn drone + recycle mover");
+    }
+}
+
+// Drives the dangling-proxy-key bug all the way to the `StableVec::index_mut` panic.
+// Removing `RigidBody` frees the collider's kinematic proxy slot but leaves its key
+// pointing there; a new kinematic collider reuses that slot; despawning the first entity
+// then frees the newcomer's slot via the stale key, so the live newcomer's next broad-phase
+// update indexes an empty slot.
+#[cfg(all(feature = "2d", feature = "default-collider"))]
+#[test]
+fn stale_proxy_key_panics_broad_phase() {
+    use crate::collider_tree::ColliderTreeProxyKey;
+    use bevy::ecs::entity::Entity;
+
+    fn key_of(app: &App, e: Entity) -> ColliderTreeProxyKey {
+        *app.world().entity(e).get::<ColliderTreeProxyKey>().unwrap()
+    }
+
+    let mut app = create_app();
+    app.world_mut().spawn((
+        RigidBody::Static,
+        Position(Vector::NEG_Y * 50.0),
+        Collider::rectangle(1000.0, 10.0),
+    ));
+
+    // Drone: dynamic, then swapped to kinematic (proxy moves into the kinematic tree).
+    let drone = app
+        .world_mut()
+        .spawn((
+            RigidBody::Dynamic,
+            Position(Vector::new(0.0, 30.0)),
+            LinearVelocity(Vector::new(0.0, -30.0)),
+            Collider::circle(1.0),
+        ))
+        .id();
+    tick_app(&mut app, 1.0 / 60.0);
+    {
+        let mut e = app.world_mut().entity_mut(drone);
+        e.remove::<RigidBody>();
+        e.insert(RigidBody::Kinematic);
+    }
+    tick_app(&mut app, 1.0 / 60.0);
+
+    // Remove the body: frees the kinematic proxy slot but leaves the key pointing at it.
+    let stale = key_of(&app, drone);
+    app.world_mut().entity_mut(drone).remove::<RigidBody>();
+    tick_app(&mut app, 1.0 / 60.0);
+
+    // A new moving kinematic collider reuses the freed slot.
+    let intruder = app
+        .world_mut()
+        .spawn((
+            RigidBody::Kinematic,
+            Position(Vector::new(0.0, 20.0)),
+            LinearVelocity(Vector::new(0.0, -60.0)),
+            Collider::circle(1.0),
+        ))
+        .id();
+    tick_app(&mut app, 1.0 / 60.0);
+    assert_eq!(
+        key_of(&app, intruder),
+        stale,
+        "intruder did not reuse the drone's freed slot; setup needs adjusting"
+    );
+
+    // Despawning the drone frees the intruder's slot via the stale key. The intruder is now
+    // live and moving with a key to an empty slot: the next updates hit `index_mut`.
+    app.world_mut().entity_mut(drone).despawn();
+    for _ in 0..4 {
+        tick_app(&mut app, 1.0 / 60.0);
+    }
+}
